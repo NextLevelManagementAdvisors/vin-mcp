@@ -33,6 +33,7 @@ from urllib.parse import urlparse
 
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
 from mcp.server.auth.provider import (
+    RegistrationError,
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
@@ -42,6 +43,12 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from mcp.server.auth.settings import ClientRegistrationOptions
+
+from src.redirects import (
+    legacy_domain_matches,
+    redirect_uri_matches,
+    resolve_allowed_redirects,
+)
 
 logger = logging.getLogger("vin-auth")
 
@@ -69,6 +76,7 @@ class VinPersonalAuthProvider(InMemoryOAuthProvider):
         allowed_redirect_domains: Optional[list[str]] = None,
         access_token_expiry_seconds: int = DEFAULT_ACCESS_TOKEN_EXPIRY,
         state_dir: Optional[str] = None,
+        allowed_redirect_patterns: Optional[list[str]] = None,
     ):
         super().__init__(
             base_url=base_url,
@@ -79,6 +87,13 @@ class VinPersonalAuthProvider(InMemoryOAuthProvider):
             allowed_redirect_domains
             if allowed_redirect_domains is not None
             else ["claude.ai", "claude.com", "localhost"]
+        )
+        # Documented AI-client callbacks (Claude, loopback, Cursor/Grok Bot, ChatGPT) + env overrides;
+        # None = MCP_ALLOWED_REDIRECTS=any (unrestricted). Legacy domains above stay honoured (union).
+        self.allowed_redirect_patterns = (
+            allowed_redirect_patterns
+            if allowed_redirect_patterns is not None
+            else resolve_allowed_redirects()
         )
         self.access_token_expiry_seconds = access_token_expiry_seconds
         self._state_dir = Path(state_dir or DEFAULT_STATE_DIR)
@@ -133,18 +148,21 @@ class VinPersonalAuthProvider(InMemoryOAuthProvider):
         self._state_file().write_text(json.dumps(data, indent=2))
 
     def _is_redirect_allowed(self, redirect_uri: str) -> bool:
-        if self.allowed_redirect_domains is None:
+        """Allowed if it matches the client-callback patterns OR the legacy domain list."""
+        if self.allowed_redirect_patterns is None:  # MCP_ALLOWED_REDIRECTS=any
             return True
-        try:
-            host = urlparse(redirect_uri).hostname or ""
-            return any(
-                host == domain or host.endswith(f".{domain}")
-                for domain in self.allowed_redirect_domains
-            )
-        except Exception:
-            return False
+        if redirect_uri_matches(redirect_uri, self.allowed_redirect_patterns):
+            return True
+        return legacy_domain_matches(redirect_uri, self.allowed_redirect_domains or [])
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        # Reject at registration (HTTP 400 invalid_redirect_uri) instead of failing later at /authorize.
+        for uri in client_info.redirect_uris or []:
+            if not self._is_redirect_allowed(str(uri)):
+                raise RegistrationError(
+                    error="invalid_redirect_uri",
+                    error_description=f"Redirect URI '{uri}' is not allowed.",
+                )
         await super().register_client(client_info)
         self._save_state()
 
