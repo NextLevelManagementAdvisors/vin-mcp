@@ -20,7 +20,7 @@ classifiers = [
     "Intended Audience :: Developers",
 ]
 dependencies = [
-    "FastMCP>=2.14.0",
+    "FastMCP==4.0.9",  # pinned to the version running in prod (FD-0396); bump deliberately
     "mcp>=1.2.0",
     "cachetools>=5.3.0",
     "httpx",
